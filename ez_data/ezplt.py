@@ -123,10 +123,20 @@ def waterfall(x: DARR, y: DARR, z: DARR,
               cbar: bool = True,
               logz: bool = False,
               vmin: float = None, vmax: float = None,
+              offset: float | np.ndarray | List[float] = None,
               **kwargs) -> WATERFALL:
     """
     Create a waterfall plot 
     (series of lines plots with colors corresponding to some third variable)
+
+    offset: float or sequence, optional
+        Vertically offset successive curves so they stack rather than overlap.
+        A scalar applies a cumulative shift, so the k-th curve is raised by
+        k * offset (in the same order the curves are enumerated, i.e. along
+        whichever axis of x/y matches z). A sequence gives an explicit offset
+        per curve (its length must equal the number of curves), allowing the
+        curves to be spaced by z or any other quantity. Colors still encode
+        the true, unshifted z. Defaults to None (no offset).
     """
 
     chart = ax or plt.gca()
@@ -154,11 +164,24 @@ def waterfall(x: DARR, y: DARR, z: DARR,
         else:
             norm = colors.Normalize(vmin, vmax)
 
+    # resolve the per-curve vertical offsets (empty -> no shift)
+    n_curves = zval.size
+    if offset is None:
+        offs = np.zeros(n_curves)
+    elif np.isscalar(offset):
+        offs = np.arange(n_curves) * float(offset)
+    else:
+        offs = np.asarray(offset, dtype=float).ravel()
+        if offs.size != n_curves:
+            raise ValueError(
+                f"offset sequence length {offs.size} does not match the "
+                f"number of curves {n_curves}")
+
     if zval.size == xval.shape[0]:
-        segs = [np.column_stack([xval[i, :], yval[i, :]]) 
+        segs = [np.column_stack([xval[i, :], yval[i, :] + offs[i]]) 
                 for i in range(xval.shape[0])]
     elif zval.size == xval.shape[1]:
-        segs = [np.column_stack([xval[:, i], yval[:, i]]) 
+        segs = [np.column_stack([xval[:, i], yval[:, i] + offs[i]]) 
                 for i in range(xval.shape[1])]
     else:
         raise ValueError(f"Provided z does not match the dimensions of x and y")
@@ -398,6 +421,7 @@ class ezpltDatasetAccessor():
                   cbar: bool = True,
                   logz: bool = False, 
                   vmin: float = None, vmax: float = None, 
+                  offset: float | np.ndarray | List[float] = None,
                   **kwargs) -> WATERFALL:
         """Accessor to waterfall"""
 
@@ -408,7 +432,8 @@ class ezpltDatasetAccessor():
             z = z.mean(dim = reduce_zdim, keep_attrs = True)
 
         return waterfall(x, y, z, ax, 
-                         cmap, norm, cbar, logz, vmin, vmax, **kwargs)
+                         cmap, norm, cbar, logz, vmin, vmax, 
+                         offset = offset, **kwargs)
     
     def ccolormesh(self, x: str | DARR, y: str | DARR, 
                    zx: str | DARR = None, zy: str | DARR = None, 
@@ -462,6 +487,7 @@ class ezpltDataArrayAccessor():
                   cbar: bool = True,
                   logz: bool = False, 
                   vmin: float = None, vmax: float = None, 
+                  offset: float | np.ndarray | List[float] = None,
                   **kwargs) -> WATERFALL:
         """Accessor to waterfall"""
 
@@ -476,4 +502,5 @@ class ezpltDataArrayAccessor():
             z = z.mean(dim = reduce_zdim, keep_attrs = True)
 
         return waterfall(x, y, z, ax, 
-                         cmap, norm, cbar, logz, vmin, vmax, **kwargs)
+                         cmap, norm, cbar, logz, vmin, vmax, 
+                         offset = offset, **kwargs)
