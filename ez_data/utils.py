@@ -14,11 +14,11 @@ XR_OBJ = xr.Dataset | xr.DataArray
 def align_dims(obj: XR_OBJ, replace: bool = False, **alignment) -> XR_OBJ:
     """
     Often some coordinates will be aligned with a dimension. In this case, we
-    can collapse the coordinate array down to that dimension and rename the
-    dimension, giving us a coordinate that is both logical and physical. The new
-    coord retains the attrs of the original coordinate. If replace is False, 
-    instead of a strict replacement, we create a new coordinate with the same 
-    name as the original plus a trailing '_'.
+    can collapse the coordinate array down to that dimension and swap it in as
+    the dimension's index, giving us a coordinate that is both logical and
+    physical. The new coord retains the attrs of the original coordinate. If
+    replace is False, instead of a strict replacement, we create a new
+    coordinate with the same name as the original plus a trailing '_'.
     """
 
     rename = alignment if replace else {k: v+'_' for k, v in alignment.items()}
@@ -28,26 +28,29 @@ def align_dims(obj: XR_OBJ, replace: bool = False, **alignment) -> XR_OBJ:
             continue
 
         og_cd = obj.coords[cd]
-        
+
         if dim not in og_cd.dims:
             continue
 
         other_dims = [d for d in og_cd.dims if d != dim]
         new_cd_data = og_cd.mean(dim = other_dims) if other_dims else og_cd
-        
+
         # create new coordinate with preserved attributes
         new_cd = xr.DataArray(
             new_cd_data.values,
             dims = [dim],
             attrs = og_cd.attrs
         )
-        
-        # add the new coordinate to the dataset
-        obj = obj.assign_coords({rename[dim]: new_cd})
-        
+
+        # drop the original first so the assignment below isn't undone
         if replace:
             obj = obj.drop_vars(cd)
-    
+
+        # add the new coordinate and make it the index of `dim`
+        obj = obj.assign_coords({rename[dim]: new_cd})
+        if rename[dim] != dim:
+            obj = obj.swap_dims({dim: rename[dim]})
+
     return obj
 
 def smart_sel(obj: XR_OBJ, tolerance: float = None, drop: bool=False, **coords) -> XR_OBJ:
@@ -548,9 +551,19 @@ def sqlite_to_xarray(path: str | Path,
                     df[d] = df[d].apply(lambda x: np.frombuffer(x, dtype = '<i8')[0])
 
 
-            # drop id column if present
-            if 'id' in df.columns:
-                df = df.drop(columns = 'id')
+            # Drop any columns not declared in the schema. This removes
+            # surrogate keys such as the `id`/AUTOINCREMENT column written by
+            # older DatabaseLogger tables (and any rowid alias), while never
+            # touching a declared coordinate or data column -- so a user
+            # channel named `ID` survives. Schema-driven rather than a
+            # hardcoded `id` match, which was case-sensitive and would leak an
+            # `_id`-style key or eat a lowercase `id` data column.
+            known = set(dims) | set(schema['coord_names']) | set(schema['data_names'])
+            if schema.get('timestamp'):
+                known.add('timestamp')
+            extra = [c for c in df.columns if c not in known]
+            if extra:
+                df = df.drop(columns = extra)
 
             # handle duplicates
             if duplicate_mode in ('mean', 'max', 'min', 'median'):
