@@ -490,6 +490,121 @@ def parallelepiped_mask(obj: XR_OBJ | pd.DataFrame,
 
 """Dataset Load / Save Tools"""
 
+# DatabaseLogger stores `timestamp` as POSIX epoch seconds (a REAL column).
+# Epoch seconds are absolute; the time zone only enters when they are shown
+# as wall-clock times. xarray cannot hold tz-aware datetimes, so the reader
+# returns tz-naive datetime64[ns] wall-clock times and records the zone in
+# the variable's attrs['time_zone'], which xarray_to_sqlite uses to convert
+# back. Wall-clock time in a zone with DST repeats one hour per year; times
+# in that hour are ambiguous (and run backwards), which is warned about.
+
+_NS_PER_MIN = 60 * 10**9
+_NS_PER_HOUR = 3600 * 10**9
+
+def _resolve_tz(time_zone: str):
+    """'local' -> this machine's zone (DST-aware); otherwise an IANA name."""
+    if time_zone == 'local':
+        from dateutil.tz import tzlocal
+        return tzlocal()
+    return time_zone
+
+def _offsets_by_minute(utc_ns: np.ndarray, valid: np.ndarray, tz):
+    """
+    UTC offsets (int ns) in `tz` of UTC instants (int ns since the epoch),
+    and a mask of instants in the hour repeated at a DST change.
+
+    Zone rules change only on whole minutes, so everything is evaluated once
+    per distinct minute and broadcast (pandas handles dateutil's tzlocal
+    element by element, ~30 us/point). Ambiguity: wall time w(e) = e + off(e)
+    is shared with e + h iff off(e + h) = off(e) - h, for h = +-1 h
+    (assumes 1-hour DST shifts).
+    """
+    off = np.zeros(utc_ns.shape, dtype=np.int64)
+    amb = np.zeros(utc_ns.shape, dtype=bool)
+    if not valid.any():
+        return off, amb
+    mins, inv = np.unique(utc_ns[valid] // _NS_PER_MIN * _NS_PER_MIN,
+                          return_inverse=True)
+
+    def off_at(m):
+        u = pd.DatetimeIndex(m.view('datetime64[ns]')).tz_localize('UTC')
+        wall = np.asarray(u.tz_convert(tz).tz_localize(None),
+                          dtype='datetime64[ns]').view(np.int64)
+        return wall - m
+
+    o = off_at(mins)
+    a = (off_at(mins + _NS_PER_HOUR) == o - _NS_PER_HOUR) | \
+        (off_at(mins - _NS_PER_HOUR) == o + _NS_PER_HOUR)
+    off[valid] = o[inv]
+    amb[valid] = a[inv]
+    return off, amb
+
+def epoch_to_datetime(seconds, time_zone: str = 'local') -> np.ndarray:
+    """
+    Convert POSIX epoch seconds (NaN allowed) to tz-naive datetime64[ns]
+    wall-clock times in `time_zone`. Shape is preserved; NaN becomes NaT.
+
+    time_zone : 'local' (this machine's zone), 'UTC', or an IANA name such
+        as 'America/New_York'.
+    """
+    sec = np.asarray(seconds, dtype=float)
+    utc = np.asarray(pd.to_datetime(sec.ravel(), unit='s'),
+                     dtype='datetime64[ns]')
+    if time_zone.upper() == 'UTC':
+        return utc.reshape(sec.shape)
+
+    valid = ~np.isnat(utc)
+    i = utc.view(np.int64)
+    off, amb = _offsets_by_minute(i, valid, _resolve_tz(time_zone))
+    if amb.any():
+        warnings.warn(
+            f"{int(amb.sum())} timestamp(s) fall in the hour repeated by a DST "
+            f"change in {time_zone!r}: there the wall-clock times are "
+            f"ambiguous and run backwards. Use time_zone='UTC' for a "
+            f"monotonic, exactly invertible time axis."
+        )
+    # off is 0 where invalid, so NaT stays NaT
+    return (i + off).view('datetime64[ns]').reshape(sec.shape)
+
+def datetime_to_epoch(times, time_zone: str = 'local') -> np.ndarray:
+    """
+    Inverse of epoch_to_datetime: tz-naive wall-clock datetime64 values in
+    `time_zone` -> POSIX epoch seconds (float, NaT -> NaN). Shape preserved.
+
+    Ambiguous wall-clock times (the repeated DST hour) cannot be inverted
+    exactly; they are taken as the first occurrence (DST), with a warning.
+    """
+    arr = np.asarray(times, dtype='datetime64[ns]')
+    flat = arr.ravel()
+    valid = ~np.isnat(flat)
+    w = flat.view(np.int64)
+    e = w.copy()
+
+    if time_zone.upper() != 'UTC' and valid.any():
+        tz = _resolve_tz(time_zone)
+        # Offset per distinct wall-clock minute (offsets are whole minutes,
+        # so a wall minute never straddles a change)
+        wmins, inv = np.unique(w[valid] // _NS_PER_MIN * _NS_PER_MIN,
+                               return_inverse=True)
+        W = pd.DatetimeIndex(wmins.view('datetime64[ns]'))
+        U = W.tz_localize(
+            tz, ambiguous=np.ones(len(W), dtype=bool), nonexistent='raise',
+        ).tz_convert('UTC').tz_localize(None)
+        offw = wmins - np.asarray(U, dtype='datetime64[ns]').view(np.int64)
+        e[valid] = w[valid] - offw[inv]
+
+        _, amb = _offsets_by_minute(e, valid, tz)
+        if amb.any():
+            warnings.warn(
+                f"{int(amb.sum())} timestamp(s) fall in the hour repeated by a "
+                f"DST change in {time_zone!r} and are ambiguous; they are saved "
+                f"as the first (DST) occurrence, so some may be off by 1 h."
+            )
+
+    out = e / 1e9
+    out[~valid] = np.nan
+    return out.reshape(arr.shape)
+
 def _to_builtin(obj):
     if isinstance(obj, (list, tuple)):
         return [_to_builtin(x) for x in obj]
@@ -499,11 +614,20 @@ def _to_builtin(obj):
         return obj.item()
     return obj
 
-def sqlite_to_xarray(path: str | Path, 
-                     duplicate_mode: str = 'stack', 
-                     dropbox_mode: bool = False) -> xr.Dataset:
+def sqlite_to_xarray(path: str | Path,
+                     duplicate_mode: str = 'stack',
+                     dropbox_mode: bool = False,
+                     time_zone: str | None = 'local') -> xr.Dataset:
     """
     Load data stored in SQLite using `pyPulses.core.database` into an xarray.Dataset
+
+    time_zone : str or None, default 'local'
+        How to present the `timestamp` column (stored as epoch seconds):
+        'local' (this machine's zone), 'UTC', or an IANA name such as
+        'America/New_York' give tz-naive datetime64[ns] wall-clock times,
+        with the zone recorded in timestamp.attrs['time_zone']. None leaves
+        the raw epoch seconds (float). Wall-clock times are ambiguous in the
+        hour repeated at a DST change; 'UTC' avoids that.
     """
 
     path = Path(path).with_suffix('.db')
@@ -610,6 +734,17 @@ def sqlite_to_xarray(path: str | Path,
                 except Exception:
                     ds[var].attrs[key] = value
 
+        # epoch seconds -> wall-clock datetimes (after attrs are attached, so
+        # the time_zone attr reflects this read, not a stored one)
+        if time_zone is not None and 'timestamp' in ds \
+                and np.issubdtype(ds['timestamp'].dtype, np.number):
+            ts = ds['timestamp']
+            attrs = {**ts.attrs, 'time_zone': time_zone}
+            ds['timestamp'] = xr.DataArray(
+                epoch_to_datetime(ts.values, time_zone),
+                dims = ts.dims, attrs = attrs,
+            )
+
         # promote physical coordinates to coords
         for cname in schema['coord_names']:
             if cname in ds:
@@ -620,12 +755,34 @@ def sqlite_to_xarray(path: str | Path,
 
     return ds
 
-def xarray_to_sqlite(ds: xr.Dataset, path: str | Path, overwrite: bool = False):
+def xarray_to_sqlite(ds: xr.Dataset, path: str | Path, overwrite: bool = False,
+                     time_zone: str | None = None):
     """
     Save an xarray.Dataset to SQLite in the same schema `pyPulses.core.database`
+
+    A datetime64 `timestamp` is stored back as epoch seconds, interpreting
+    the wall-clock times in `time_zone`, which defaults to the variable's
+    attrs['time_zone'] (set by sqlite_to_xarray). It is an error if neither
+    is available, rather than guessing a zone and shifting the times.
     """
 
     path = Path(path).with_suffix('.db')
+
+    if 'timestamp' in ds.variables and \
+            np.issubdtype(ds['timestamp'].dtype, np.datetime64):
+        ts = ds['timestamp']
+        zone = time_zone or ts.attrs.get('time_zone')
+        if zone is None:
+            raise ValueError(
+                "timestamp is datetime64 but its time zone is unknown "
+                "(no attrs['time_zone'], e.g. dropped by an xarray operation). "
+                "Pass time_zone='local', 'UTC', or an IANA name."
+            )
+        attrs = {k: v for k, v in ts.attrs.items() if k != 'time_zone'}
+        epoch = xr.DataArray(datetime_to_epoch(ts.values, zone),
+                             dims = ts.dims, attrs = attrs)
+        ds = ds.assign_coords(timestamp = epoch) if 'timestamp' in ds.coords \
+            else ds.assign(timestamp = epoch)
     if path.exists():
         if overwrite: 
             path.unlink()
